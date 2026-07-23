@@ -1,0 +1,335 @@
+{
+  "type": "message",
+  "attachments": [
+    {
+      "contentType": "application/vnd.microsoft.card.adaptive",
+      "content": {
+        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+        "type": "AdaptiveCard",
+        "version": "1.4",
+        "body": [
+          {
+            "type": "Container",
+            "style": "warning",
+            "bleed": true,
+            "items": [
+              {
+                "type": "TextBlock",
+                "size": "Large",
+                "weight": "Bolder",
+                "text": "\ud83d\udfe1 EC2 Instance Reboot Maintenance Scheduled",
+                "wrap": true
+              },
+              {
+                "type": "TextBlock",
+                "text": "EC2 \u2022 us-east-1 (us-east-1a) \u2022 Pending",
+                "isSubtle": true,
+                "spacing": "None",
+                "wrap": true
+              }
+            ]
+          },
+          {
+            "type": "Container",
+            "separator": true,
+            "spacing": "Small",
+            "items": [
+              {
+                "type": "ColumnSet",
+                "columns": [
+                  {
+                    "type": "Column",
+                    "width": "stretch",
+                    "items": [
+                      {
+                        "type": "TextBlock",
+                        "weight": "Bolder",
+                        "size": "Small",
+                        "isSubtle": true,
+                        "text": "STATUS"
+                      },
+                      {
+                        "type": "TextBlock",
+                        "text": "Pending",
+                        "wrap": true,
+                        "spacing": "None"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "Column",
+                    "width": "stretch",
+                    "items": [
+                      {
+                        "type": "TextBlock",
+                        "weight": "Bolder",
+                        "size": "Small",
+                        "isSubtle": true,
+                        "text": "ACTIONABILITY"
+                      },
+                      {
+                        "type": "TextBlock",
+                        "text": "\u26a0\ufe0f Action Required",
+                        "wrap": true,
+                        "spacing": "None"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "Container",
+            "separator": true,
+            "spacing": "Small",
+            "items": [
+              {
+                "type": "ColumnSet",
+                "columns": [
+                  {
+                    "type": "Column",
+                    "width": "stretch",
+                    "items": [
+                      {
+                        "type": "TextBlock",
+                        "weight": "Bolder",
+                        "size": "Small",
+                        "isSubtle": true,
+                        "text": "EVENT CATEGORY"
+                      },
+                      {
+                        "type": "TextBlock",
+                        "text": "Scheduled Change",
+                        "wrap": true,
+                        "spacing": "None"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "Column",
+                    "width": "stretch",
+                    "items": [
+                      {
+                        "type": "TextBlock",
+                        "weight": "Bolder",
+                        "size": "Small",
+                        "isSubtle": true,
+                        "text": "SERVICE"
+                      },
+                      {
+                        "type": "TextBlock",
+                        "text": "EC2",
+                        "wrap": true,
+                        "spacing": "None"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "Container",
+            "separator": true,
+            "spacing": "Small",
+            "items": [
+              {
+                "type": "ColumnSet",
+                "columns": [
+                  {
+                    "type": "Column",
+                    "width": "stretch",
+                    "items": [
+                      {
+                        "type": "TextBlock",
+                        "weight": "Bolder",
+                        "size": "Small",
+                        "isSubtle": true,
+                        "text": "ACCOUNT"
+                      },
+                      {
+                        "type": "TextBlock",
+                        "text": "thecornelis-dev-357225030460",
+                        "wrap": true,
+                        "spacing": "None"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "Column",
+                    "width": "stretch",
+                    "items": [
+                      {
+                        "type": "TextBlock",
+                        "weight": "Bolder",
+                        "size": "Small",
+                        "isSubtle": true,
+                        "text": "REGION"
+                      },
+                      {
+                        "type": "TextBlock",
+                        "text": "us-east-1 (us-east-1a)",
+                        "wrap": true,
+                        "spacing": "None"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "Container",
+            "separator": true,
+            "spacing": "Small",
+            "items": [
+              {
+                "type": "ColumnSet",
+                "columns": [
+                  {
+                    "type": "Column",
+                    "width": "stretch",
+                    "items": [
+                      {
+                        "type": "TextBlock",
+                        "weight": "Bolder",
+                        "size": "Small",
+                        "isSubtle": true,
+                        "text": "START TIME"
+                      },
+                      {
+                        "type": "TextBlock",
+                        "text": "2026-07-25T02:00:00Z",
+                        "wrap": true,
+                        "spacing": "None"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "Column",
+                    "width": "stretch",
+                    "items": [
+                      {
+                        "type": "TextBlock",
+                        "weight": "Bolder",
+                        "size": "Small",
+                        "isSubtle": true,
+                        "text": "END TIME"
+                      },
+                      {
+                        "type": "TextBlock",
+                        "text": "2026-07-25T04:00:00Z",
+                        "wrap": true,
+                        "spacing": "None"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "type": "Container",
+            "separator": true,
+            "spacing": "Small",
+            "items": [
+              {
+                "type": "TextBlock",
+                "weight": "Bolder",
+                "size": "Small",
+                "isSubtle": true,
+                "text": "AFFECTED RESOURCES"
+              },
+              {
+                "type": "TextBlock",
+                "text": "test-web-a, test-db-b",
+                "wrap": true,
+                "spacing": "None"
+              }
+            ]
+          },
+          {
+            "type": "Container",
+            "separator": true,
+            "spacing": "Small",
+            "items": [
+              {
+                "type": "TextBlock",
+                "weight": "Bolder",
+                "size": "Small",
+                "isSubtle": true,
+                "text": "RECOMMENDED ACTION"
+              },
+              {
+                "type": "TextBlock",
+                "text": "No action needed to allow the reboot; to control timing, stop/start the instance yourself before the window.",
+                "wrap": true,
+                "spacing": "None"
+              }
+            ]
+          },
+          {
+            "type": "Container",
+            "separator": true,
+            "spacing": "Small",
+            "items": [
+              {
+                "type": "TextBlock",
+                "weight": "Bolder",
+                "size": "Small",
+                "isSubtle": true,
+                "text": "DETAILS"
+              },
+              {
+                "type": "TextBlock",
+                "text": "Preview: tracking button inline with dashboard button.",
+                "wrap": true,
+                "spacing": "None"
+              }
+            ]
+          },
+          {
+            "type": "ColumnSet",
+            "spacing": "Medium",
+            "separator": true,
+            "columns": [
+              {
+                "type": "Column",
+                "width": "stretch",
+                "items": [
+                  {
+                    "type": "ActionSet",
+                    "actions": [
+                      {
+                        "type": "Action.OpenUrl",
+                        "title": "Open AWS Health Dashboard",
+                        "url": "https://health.aws.amazon.com/health/home#/account/dashboard/"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "type": "Column",
+                "width": "auto",
+                "verticalContentAlignment": "Center",
+                "items": [
+                  {
+                    "type": "ActionSet",
+                    "actions": [
+                      {
+                        "type": "Action.Submit",
+                        "title": "NN001"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

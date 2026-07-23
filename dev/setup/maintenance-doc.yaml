@@ -1,0 +1,42 @@
+description: >-
+  Test maintenance runbook (Scenario 2). Snapshots the instance's volumes and
+  tags the instance to prove the SSM-document path executed.
+schemaVersion: '0.3'
+parameters:
+  InstanceId:
+    type: String
+    description: The EC2 instance under maintenance
+mainSteps:
+  - name: getVolumes
+    action: aws:executeAwsApi
+    inputs:
+      Service: ec2
+      Api: DescribeInstances
+      InstanceIds:
+        - '{{ InstanceId }}'
+    outputs:
+      - Name: VolumeId
+        Selector: $.Reservations[0].Instances[0].BlockDeviceMappings[0].Ebs.VolumeId
+        Type: String
+  - name: snapshotRoot
+    action: aws:executeAwsApi
+    inputs:
+      Service: ec2
+      Api: CreateSnapshot
+      VolumeId: '{{ getVolumes.VolumeId }}'
+      Description: 'ssm-doc pre-maintenance {{ InstanceId }}'
+      TagSpecifications:
+        - ResourceType: snapshot
+          Tags:
+            - Key: CreatedBy
+              Value: health-automation-test
+  - name: markInstance
+    action: aws:executeAwsApi
+    inputs:
+      Service: ec2
+      Api: CreateTags
+      Resources:
+        - '{{ InstanceId }}'
+      Tags:
+        - Key: LastSsmDocRun
+          Value: 'true'

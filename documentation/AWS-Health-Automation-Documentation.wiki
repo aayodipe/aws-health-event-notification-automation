@@ -1,0 +1,429 @@
+= AWS Health Event Automation =
+
+'''Status:''' Validated in development — pending production rollout<br>
+'''Owner:''' [name/role]<br>
+'''Last updated:''' July 2026<br>
+'''Package:''' <code>aws-health-automation</code>
+
+== Overview ==
+
+This system automates the handling of AWS Health events. When AWS publishes a Health notification — an operational issue, a scheduled maintenance window, or an account notification — the system:
+
+# captures it in real time,
+# notifies the team by '''email''' and a '''Microsoft Teams card''' with a persistent tracking number,
+# and, for scheduled maintenance, '''automatically runs per-server maintenance procedures''' at the maintenance window, reporting each outcome back to both channels.
+
+Every notification about the same underlying event — the original alert, later updates, the resolution notice, and the automation result — carries the '''same tracking number''' (NN001, NN002, …), so related messages can be followed as one thread.
+
+Maintenance procedures are assigned '''per server by tag'''. Different servers affected by the same event can run completely different procedures, delivered by any of three mechanisms (bundled script, SSM Automation document, or a script already on the server).
+
+== Architecture ==
+
+[[File:aws-health-automation-architecture.png|900px|AWS Health event automation — architecture]]
+
+=== Components ===
+
+{| class="wikitable"
+! Component !! AWS Service !! Purpose
+|-
+| Event capture rule || EventBridge || Matches events with source <code>aws.health</code> and invokes the notifier
+|-
+| Notifier Lambda || Lambda (Python 3.12) || Assigns/reuses the tracking number, detects changes, formats and sends the notification, schedules the automation
+|-
+| Alert topic || SNS || Email fan-out
+|-
+| Teams delivery || Power Automate Workflows webhook || Receives the Adaptive Card by HTTP POST and posts it to the channel
+|-
+| Automation scheduler || EventBridge Scheduler || One-time schedule per maintenance event; self-deletes after running
+|-
+| Automation Lambda || Lambda (Python 3.12) || Entry point at the window; prepares the environment and runs the dispatcher
+|-
+| Dispatcher || <code>src/pre_maintenance.sh</code> || Routes each affected instance to its own procedure based on tags
+|-
+| Event store || DynamoDB || Tracking counter, per-event fingerprint, audit trail (90-day TTL)
+|-
+| Dead-letter queue || SQS || Captures events the notifier failed to process
+|-
+| Alarms || CloudWatch || Notifier errors and DLQ depth; both notify the SNS topic
+|-
+| Webhook secret || SSM Parameter Store || <code>/health-automation/teams-webhook</code>
+|}
+
+=== Event flow ===
+
+# AWS Health publishes an event to the account's default EventBridge bus. Events are '''regional''' — deploy per region.
+# The rule invokes the notifier Lambda.
+# The notifier looks up the event ARN in DynamoDB:
+#* '''Unseen''' → allocate the next tracking number (atomic DynamoDB counter), mark as NEW.
+#* '''Seen, unchanged''' → skip silently (no duplicate spam).
+#* '''Seen, changed''' (status, times, description, or affected resources differ) → reuse the existing tracking number, mark as UPDATE.
+# The notifier sends the card and email, then — for a <code>scheduledChange</code> with a future start time — creates a one-time Scheduler entry.
+# At the window, the automation Lambda runs the dispatcher, which handles each affected instance independently.
+# The result (SUCCESS or FAILED) is posted to email and Teams with the same tracking number, and written to the DynamoDB record.
+# Failures after Lambda retries land in the DLQ; alarms email the team.
+
+== Tracking numbers ==
+
+Each distinct Health event receives a number of the form '''NN001'''. It is displayed as a bold badge at the bottom right of every card and prefixed to every email subject.
+
+* '''Allocation:''' an atomic counter item in DynamoDB (<code>TRACKING#COUNTER</code>), so numbers are never duplicated even under concurrent events.
+* '''Reuse:''' AWS reuses the same <code>eventArn</code> for all updates about one event, so follow-ups automatically inherit the original number. An operational issue notified as NN001 will still be NN001 when it is resolved.
+* '''Change detection:''' the notifier stores a fingerprint (status code, start/end times, first 300 characters of the description, sorted affected entities). A repeat event with an identical fingerprint is suppressed; any difference produces an UPDATE notification.
+* '''Visual cues:''' UPDATE cards add "🔁 UPDATE to earlier notification" to the subtitle, and a card whose status is '''Resolved''' is rendered with a green title band regardless of category.
+* '''Email searchability:''' subjects read <code>[NN001] [AWS Health] …</code> and <code>[NN001] (UPDATE) [AWS Health] …</code>, so searching the mailbox for a number returns the whole thread.
+
+== Notification content ==
+
+=== Teams card ===
+
+A severity-coloured title band over a compact grid of paired rows.
+
+{| class="wikitable"
+! Element !! Content !! Source
+|-
+| Title band || Prettified event name (e.g. ''EC2 Instance Reboot Maintenance Scheduled''). Band colour: red = issue, yellow = scheduled change, blue = account notification, green = resolved or automation success || <code>eventTypeCode</code>, <code>eventTypeCategory</code>, <code>statusCode</code>
+|-
+| Subtitle || Service • Region (AZ) • Status, plus the UPDATE marker where applicable || event fields
+|-
+| Status / Actionability || Ongoing, Pending, Resolved; "⚠ Action Required" or "Informational" || <code>statusCode</code> (derived from times if absent); category + affected entities
+|-
+| Event Category / Service || Issue, Scheduled Change, Account Notification; the AWS service || event fields
+|-
+| Account / Region || <code>alias-accountnumber</code>; region with availability zone when provided || IAM ListAccountAliases, event fields
+|-
+| Start time / End time || The window || <code>startTime</code>, <code>endTime</code>
+|-
+| Affected Resources || EC2 instance IDs resolved to their '''Name tag''' where possible || <code>affectedEntities</code>, EC2 DescribeInstances
+|-
+| Recommended Action || Shown only when a recommendation exists: event-type-specific advice where defined, otherwise category-level guidance || mapping in <code>_recommended_action()</code>
+|-
+| Details || First paragraph of the AWS description || <code>eventDescription.latestDescription</code>
+|-
+| Footer row || ''Open AWS Health Dashboard'' button (left) and the tracking badge (bottom right, non-functional by design) || —
+|}
+
+'''Known limitation:''' Teams appends "''&lt;owner&gt; used a Workflow template to send this card''" beneath every card. This cannot be removed. In production, create the workflow under a '''service account''' so a neutral name appears, and add co-owners for continuity.
+
+=== Email ===
+
+Plain-text equivalent of the card, prefixed with the tracking number, including the event ARN for reference.
+
+== Maintenance procedures and the dispatcher ==
+
+=== Scope: which events trigger procedures ===
+
+Automated procedures run '''only for events in the <code>scheduledChange</code> category''' that carry a future start time, because only those announce a window to act ahead of. <code>issue</code> and <code>accountNotification</code> events are '''notify-only''': the notifier sends the card and email, no schedule is created, the dispatcher never runs, and tags on the affected instances are not read at all.
+
+This is deliberate. An issue reports a condition that is already occurring, has no scheduled time to anchor an action to, and generally requires human judgement (fail over, or wait, depending on customer impact). Automating a response to issues is a separate feature decision — it would need its own tag (for example <code>IssueResponseScript</code>) and an explicit rule about which event type codes qualify, rather than being enabled silently by the existing tags.
+
+Consequence for operators: a server is tagged once, and the tagging lies dormant until a maintenance event names that server. There is no cost or risk to tagging a server that only ever receives issue notifications.
+
+=== Tag scheme ===
+
+Procedures are assigned per instance using tags. Nothing is hard-coded to a server, and adding or changing a server's behaviour requires no code change or deployment.
+
+{| class="wikitable"
+! Tag !! Value !! Meaning
+|-
+| <code>MaintenanceAutomation</code> || <code>enabled</code> || '''Opt-in guard.''' Instances without this exact value are listed as skipped and never acted upon.
+|-
+| <code>MaintenanceScript</code> || <code>&lt;name&gt;</code> || Run the bundled script <code>src/scripts/&lt;name&gt;.sh</code>
+|-
+| || <code>ssm:&lt;DocumentName&gt;</code> || Start that SSM Automation document against the instance
+|-
+| || <code>local:&lt;path&gt;</code> || Execute that script, already present on the instance, via SSM Run Command
+|-
+| || ''(absent)'' || Instance is skipped with "no MaintenanceScript tag"
+|-
+| <code>Name</code> || free text || Used for display on cards and in logs
+|}
+
+Two servers affected by the same event may carry different values and will run different procedures in the same run. Servers sharing a value share a procedure, so groups need no separate configuration.
+
+=== The three delivery mechanisms ===
+
+{| class="wikitable"
+! !! Bundled script !! SSM Automation document !! On-server script
+|-
+| '''Tag value''' || <code>snapshot-volumes</code> || <code>ssm:MyRunbook</code> || <code>local:/opt/scripts/x.sh</code>
+|-
+| '''Where the code lives''' || <code>src/scripts/</code> in the Lambda package || SSM document in the AWS account || On the instance's filesystem
+|-
+| '''Runs with''' || The automation Lambda's IAM role || The automation Lambda's IAM role (unless the document assumes its own role) || The '''instance's''' IAM role
+|-
+| '''Changing it requires''' || Edit + <code>sam build</code> + <code>sam deploy</code> || Edit the document — '''no deployment''' || Update the file on the server — '''no deployment'''
+|-
+| '''Audit trail''' || Lambda logs + result card || SSM Automation execution history || SSM Run Command history
+|-
+| '''Best for''' || A small set of common, centrally owned behaviours || Team-owned, versioned runbooks; many distinct procedures || Procedures that must run inside the OS (service restarts, application state)
+|-
+| '''Prerequisites''' || none || document exists; Lambda permitted for its API calls || SSM Agent registered; instance profile with <code>AmazonSSMManagedInstanceCore</code>
+|}
+
+All three can be mixed freely across the fleet — the routing is per instance.
+
+=== Adding a new bundled procedure ===
+
+# Create <code>src/scripts/&lt;name&gt;.sh</code>. It receives the instance ID as <code>$1</code>; whatever it prints appears on the result card; a non-zero exit produces a red FAILED card.
+# Add <code>&lt;name&gt;</code> to the first branch of the <code>case</code> block in <code>src/pre_maintenance.sh</code>.
+# Add any AWS permissions the script needs to the automation function's policy in <code>template.yaml</code>.
+# <code>sam build</code> and <code>sam deploy</code>.
+# Tag the target servers with <code>MaintenanceScript=&lt;name&gt;</code>.
+
+=== Adding a new SSM document procedure ===
+
+# Create the document (console: Systems Manager → Documents → Create; or <code>aws ssm create-document</code>). It must accept an <code>InstanceId</code> parameter.
+# Ensure the executing role is permitted for the actions it performs.
+# Tag the target servers with <code>MaintenanceScript=ssm:&lt;DocumentName&gt;</code>. No deployment required.
+
+=== Adding an on-server procedure ===
+
+# Ensure the instance has the SSM Agent registered and an instance profile including <code>AmazonSSMManagedInstanceCore</code>. Verify with <code>aws ssm describe-instance-information</code>.
+# Place the executable script on the server (image, user-data, configuration management, or Run Command).
+# Ensure the '''instance's''' role permits any AWS API calls the script makes.
+# Tag with <code>MaintenanceScript=local:&lt;path&gt;</code>. No deployment required.
+
+=== Timing (open design item) ===
+
+The automation currently fires '''at''' the maintenance window start time. Because AWS may begin its action as soon as the window opens, pre-maintenance work should run '''ahead''' of it. The agreed intent, not yet implemented, is:
+
+* '''Pre-maintenance:''' schedule at <code>startTime − 30 minutes</code> (value to be confirmed; it should exceed the longest expected pre-script runtime). If the announced window is nearer than the lead time, run immediately rather than skip.
+* '''Post-maintenance:''' after the instance is back, poll <code>describe-instance-status</code> until checks pass, wait ~1 minute, then start the service named by a <code>PostMaintenanceService</code> tag (untagged instances need no service start).
+
+Both are changes to how the schedule time is derived in the notifier, plus a post-window script.
+
+== Prerequisites ==
+
+* AWS account permissions to create CloudFormation stacks, Lambda, SNS, DynamoDB, SQS, IAM roles, SSM parameters, EventBridge rules and Scheduler schedules
+* AWS CLI and AWS SAM CLI installed and configured; Python 3.9+ locally (Lambdas target 3.12)
+* A Microsoft Teams '''work/school''' tenant. Personal (free) Teams and Teams Communities do '''not''' support Workflows webhooks.
+* A Power Automate "Send webhook alerts to a channel" workflow on the target channel (legacy Office 365 Incoming Webhook connectors are retired)
+
+== Deployment ==
+
+=== 1. Create the Teams webhook ===
+
+# Teams → hover the channel → '''⋯''' → '''Workflows'''
+# Search "webhook" → '''Send webhook alerts to a channel'''
+# Complete the connector sign-in (separate from the Teams login), choose Team and Channel, '''Save'''
+# Copy the webhook URL (≈296 characters) and treat it as a secret
+
+If the desktop app reports "URL was unable to be opened in embedded browser", perform the setup in a browser at https://teams.microsoft.com or https://make.powerautomate.com with pop-ups allowed for <code>teams.microsoft.com</code>, <code>powerautomate.com</code> and <code>login.microsoftonline.com</code>. The URL can be retrieved later from Power Automate → My flows → the flow → Edit → expand the trigger.
+
+Verify before deploying anything:
+
+<syntaxhighlight lang="powershell">
+Invoke-RestMethod -Uri "<WEBHOOK_URL>" -Method Post -ContentType "application/json" -InFile "card-v2-preview.json"
+</syntaxhighlight>
+
+=== 2. Deploy the stack ===
+
+<syntaxhighlight lang="powershell">
+sam build
+sam deploy --guided
+</syntaxhighlight>
+
+{| class="wikitable"
+! Prompt !! Value
+|-
+| Stack name || <code>health-automation-dev</code> / <code>health-automation-prod</code>
+|-
+| Region || Region to monitor (deploy per region)
+|-
+| TeamsWebhookUrl || The webhook URL — input is hidden (NoEcho); paste once and press Enter
+|-
+| AlertEmail || Recipient address or distribution list
+|-
+| MaintenanceAutomationDocument || Optional; leave blank to use the dispatcher
+|-
+| Allow IAM role creation || '''Y''' (required)
+|-
+| Save configuration || Y — later deploys are just <code>sam build</code> + <code>sam deploy</code>
+|}
+
+=== 3. Confirm the email subscription (mandatory method) ===
+
+SNS sends a confirmation email. '''Do not click the link.''' Copy the link address, extract the <code>Token</code> parameter, and confirm by CLI:
+
+<syntaxhighlight lang="powershell">
+aws sns confirm-subscription --topic-arn <TOPIC_ARN> --token "<TOKEN>" --authenticate-on-unsubscribe true
+</syntaxhighlight>
+
+'''Why:''' every SNS email carries an unsubscribe link. Mail security scanners may follow it automatically and silently delete the subscription — this occurred during development. <code>AuthenticateOnUnsubscribe</code> requires AWS credentials to unsubscribe, defeating automated clicks.
+
+Verify a real subscription ARN is present (not <code>PendingConfirmation</code> or <code>Deleted</code>):
+
+<syntaxhighlight lang="powershell">
+aws sns list-subscriptions-by-topic --topic-arn <TOPIC_ARN> --output table
+</syntaxhighlight>
+
+== Testing ==
+
+Real Health events are infrequent, so validation uses synthetic events. The dev template accepts an extra EventBridge source <code>custom.health.test</code>, which '''must be removed for production'''.
+
+<syntaxhighlight lang="powershell">
+cd setup
+.\make-test-event.ps1 <instance-A> <instance-B> [minutesFromNow]
+cd ..
+aws events put-events --entries file://test-event.json
+</syntaxhighlight>
+
+If PowerShell blocks the script: <code>Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass</code>.
+
+Rules for test payloads:
+
+* '''Each test needs a unique event ARN''' — repeats with an identical fingerprint are suppressed by design (this is also how to test de-duplication). The helper generates a fresh ARN each run.
+* '''<code>eventTypeCategory</code> must be exactly <code>scheduledChange</code>''' and '''<code>startTime</code> must be in the future''' for the automation leg to be scheduled.
+* <code>service</code>, description and entities are display-only.
+
+=== Expected results ===
+
+# Within ~30 s: card and email, with a new tracking number; affected resources shown by Name tag.
+# <code>aws scheduler list-schedules</code> shows a <code>health-maint-…</code> entry until it fires.
+# At the window: the dispatcher runs and the result card arrives with the same tracking number. Note the result card appears '''after''' the procedures finish, so a run doing real work arrives a minute or two after the window start.
+# Re-sending an identical event produces no notification.
+
+=== Validated scenario evidence (development, July 2026) ===
+
+{| class="wikitable"
+! Scenario !! Test !! Verified by
+|-
+| 1 — bundled scripts || Two instances tagged <code>web-standard</code> and <code>db-special</code> in one event || Two snapshots with distinct descriptions; <code>LastDbSpecialRun</code> tag present only on the db instance
+|-
+| 2 — SSM documents || Two instances tagged with '''different''' documents (<code>StopInstanceMaintenanceDoc</code>, <code>HealthAutomationTestDoc</code>) in one event || Both executions listed in Automation history; one instance actually stopped; audit tags written by the documents
+|-
+| 3 — on-server script || One instance tagged <code>local:/opt/scripts/pre-maintenance.sh</code>, the other on a bundled script || Result card echoed the instance's internal hostname; on-box log file <code>/var/tmp/maintenance-history.log</code> contained a line with the matching timestamp
+|-
+| Guard || Untagged instances in an event || Result card reported "not opted in"; no API calls, no changes
+|-
+| Failure reporting || Deliberate faults (invalid webhook, bad script parameters) || Red FAILED card carrying the exact error; DLQ depth alarm emailed the team
+|}
+
+== Operations runbook ==
+
+=== Steady state ===
+
+No routine work. The system is idle between events; alarm emails are the signal that attention is needed.
+
+=== Alarm: notifier errors or DLQ depth ===
+
+# Check logs: <code>sam logs -n HealthNotifierFunction --stack-name &lt;stack&gt;</code> (or CloudWatch Logs).
+# Most common cause: a dead Teams webhook (owner account disabled, flow deleted or turned off, tenant policy change). Check the parameter value and its length (≈296 characters):
+#: <syntaxhighlight lang="powershell">aws ssm get-parameter --name /health-automation/teams-webhook --query Parameter.Value --output text</syntaxhighlight>
+# Confirm the flow is '''On''' in Power Automate → My flows and review its run history.
+# After fixing, purge the DLQ so the alarm clears. DLQ messages contain the original events if manual re-notification is needed.
+
+=== Automation FAILED card ===
+
+# The Result row carries the error text and identifies the instance and branch.
+# Full script output: <code>sam logs -n MaintenanceAutomationFunction --stack-name &lt;stack&gt;</code>.
+# For SSM document runs: Systems Manager → Automation → the execution → the failed step.
+# For on-server runs: Systems Manager → Run Command → Command history → the invocation output.
+# Perform the maintenance action manually if the window is imminent or passed.
+
+=== Rotating the Teams webhook ===
+
+<syntaxhighlight lang="powershell">
+aws ssm put-parameter --name /health-automation/teams-webhook --value "<NEW_URL>" --overwrite
+</syntaxhighlight>
+
+No redeployment — the Lambdas read the parameter at runtime.
+
+=== Email recipients ===
+
+Add with <code>aws sns subscribe</code>, then confirm by CLI with <code>--authenticate-on-unsubscribe true</code> (see Deployment §3). Prefer a distribution list. Periodically verify no subscription has become <code>Deleted</code>.
+
+=== Audit queries ===
+
+The DynamoDB table (stack output <code>EventsTable</code>) holds one item per event: tracking number, fingerprint, formatted summary, processing time, and for maintenance events the automation status and detail. Records expire after 90 days.
+
+== Production rollout checklist ==
+
+# Implement the real maintenance procedures and assign them by tag
+# '''Remove the development test artefacts''': the sample bundled scripts in <code>src/scripts/</code> (<code>web-standard.sh</code>, <code>db-special.sh</code>) and their names from the dispatcher's <code>case</code> branch, plus the test SSM documents and any test instance tags. Leaving them in place means production servers could be tagged with a sample procedure that snapshots or stops them.
+# Confirm the pre-maintenance '''lead time''' and implement the T−N scheduling change; implement post-maintenance service start if required
+# '''Remove <code>custom.health.test</code>''' from the EventBridge rule source list in <code>template.yaml</code>
+# Narrow the event pattern to the services and categories the team wants
+# Create the Workflows webhook on the production channel '''under a service account'''; add co-owners
+# Point <code>AlertEmail</code> at the team distribution list; confirm by CLI with <code>--authenticate-on-unsubscribe true</code>
+# Set an IAM account alias
+# Review IAM: consider per-document <code>AssumeRole</code> for team-owned runbooks rather than sharing the Lambda role
+# Deploy in '''every production region'''; for multi-account organisations, enable AWS Health organizational view and deploy the aggregation pattern in us-east-1
+# Roll out the opt-in tag gradually — untagged servers are unaffected, so enrolment can be incremental
+# Validate on the first genuine AWS Health notification
+# After ~2 weeks, collect feedback and tune filters, card content and the recommended-action mapping
+
+== Troubleshooting ==
+
+{| class="wikitable"
+! Symptom !! Cause !! Resolution
+|-
+| <code>sam build</code>: "'Resources' section is required" || <code>template.yaml</code> is not the template (wrong file copied or renamed) || <code>Get-Content template.yaml -TotalCount 3</code> must show <code>AWSTemplateFormatVersion</code>; restore the correct file
+|-
+| Changeset FAILED: "Circular dependency between resources" || Function-specific <code>!GetAtt</code> environment variables placed in SAM <code>Globals</code>, applied to all functions including a self-reference || Keep <code>SCHEDULER_ROLE_ARN</code> and <code>AUTOMATION_FUNCTION_ARN</code> on the notifier function's own Environment block only
+|-
+| <code>KeyError</code> on an environment variable in the automation Lambda || It imports <code>health_notifier</code> for the card builder, but that module required notifier-only variables || Read those variables with <code>os.environ.get()</code> so the module imports cleanly in both functions
+|-
+| curl: <code>CRYPT_E_NO_REVOCATION_CHECK</code> (Windows) || Schannel cannot reach certificate revocation endpoints || Add <code>--ssl-no-revoke</code>, or use PowerShell <code>Invoke-RestMethod</code>. Does not affect the Lambdas.
+|-
+| <code>put-events</code>: "Invalid JSON: Expecting property name…" || Windows PowerShell unwraps single-element arrays, producing an object instead of a list || Generate with <code>ConvertTo-Json -InputObject @(...)</code>; the helper script now validates its own output
+|-
+| PowerShell: "running scripts is disabled on this system" || Execution policy || <code>Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass</code>
+|-
+| Every instance reported "not opted in" although tags are correct || Tag lookups failing silently because the bundled AWS CLI is not executable (a Windows <code>sam build</code> produces a platform-specific launcher), or the dispatcher used a command absent from the Lambda runtime || The automation Lambda generates a Linux-safe <code>aws</code> launcher at runtime; the dispatcher aborts loudly if <code>aws</code> is unusable and avoids non-core commands
+|-
+| SSM Run Command step fails: "Error parsing parameter '--parameters'" || CLI shorthand syntax used for a structured value || Pass JSON (<code>{"commands":["…"]}</code>) instead of shorthand
+|-
+| Routing fails on a value that looks correct || A stray quote or whitespace baked into the tag by shell quoting || Retype the tag value in the console; the dispatcher now strips quotes and trims whitespace on every lookup
+|-
+| Teams card missing, email fine || Webhook parameter invalid or flow off || Runbook "Alarm" procedure; rotate the webhook
+|-
+| No email, Teams fine || Subscription <code>PendingConfirmation</code> or <code>Deleted</code> (often a mail-scanner unsubscribe) || Re-subscribe and CLI-confirm with <code>--authenticate-on-unsubscribe true</code>. SNS does not deliver messages published before confirmation.
+|-
+| No automation scheduled for a maintenance event || <code>eventTypeCategory</code> not exactly <code>scheduledChange</code>, or <code>startTime</code> past or unparseable || Correct the payload (tests); expected behaviour for late-arriving events
+|-
+| Nothing happens for a test event || Test source absent from the rule (production template), or an identical event was already processed || Use the dev template; use a fresh event ARN
+|-
+| Resources show raw IDs instead of Name tags || Instance does not exist, has no Name tag, or the read permission is missing || Expected for synthetic IDs; verify <code>ec2:DescribeInstances</code> is granted
+|-
+| Account shows a bare number || No IAM account alias, or <code>iam:ListAccountAliases</code> missing || Create an alias; verify permissions
+|-
+| SSM document execution fails with AccessDenied || Documents run under the automation Lambda's role unless they assume their own || Grant the required action in <code>template.yaml</code>, or give the document its own role
+|-
+| On-server script never runs || SSM Agent not registered or instance profile missing || <code>aws ssm describe-instance-information</code> must list the instance; attach a profile with <code>AmazonSSMManagedInstanceCore</code>
+|-
+| Workflows template not found in Teams || Legacy Connectors menu used, personal account, or the app disabled by the tenant || Use Workflows (not Connectors); requires a work/school tenant; contact IT if blocked
+|}
+
+== Security notes ==
+
+* The webhook URL is a bearer secret. It is held in SSM Parameter Store; production should use a SecureString or Secrets Manager with read access limited to the Lambda roles.
+* Email subscriptions are confirmed with <code>AuthenticateOnUnsubscribe</code> to prevent unauthenticated (including automated) unsubscribes.
+* '''The opt-in tag is the primary blast-radius control:''' no instance is ever acted upon unless it carries <code>MaintenanceAutomation=enabled</code>, and destructive procedures additionally require a deliberate <code>MaintenanceScript</code> value.
+* Lambda permissions are least-privilege for the actions in use; each new procedure's permissions should be added deliberately rather than broadened.
+* Bundled scripts and SSM documents execute with the pipeline's permissions; on-server scripts execute with the instance's. Consider this when deciding where a procedure belongs.
+* All activity is logged: CloudWatch Logs, SSM Automation and Run Command histories, the result cards, and the 90-day DynamoDB audit trail.
+
+== File inventory ==
+
+{| class="wikitable"
+! File !! Purpose
+|-
+| <code>template.yaml</code> || SAM/CloudFormation template — all infrastructure and permissions
+|-
+| <code>src/health_notifier.py</code> || Notifier Lambda: tracking numbers, change detection, card and email
+|-
+| <code>src/maintenance_automation.py</code> || Automation Lambda: prepares the environment, runs the dispatcher, reports results
+|-
+| <code>src/pre_maintenance.sh</code> || Dispatcher: per-instance routing by tag
+|-
+| <code>src/scripts/*.sh</code> || Bundled maintenance procedures
+|-
+| <code>src/requirements.txt</code> || Bundles the AWS CLI so bash scripts can call <code>aws</code>
+|-
+| <code>setup/make-test-event.ps1</code> || Generates a synthetic Health event (development only)
+|-
+| <code>setup/teardown.ps1</code> || Removes test resources
+|-
+| <code>card-v2-preview.json</code> || Static card payload for webhook-only previews
+|}

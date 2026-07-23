@@ -1,0 +1,12 @@
+{
+  "commands": [
+    "mkdir -p /opt/scripts",
+    "cat > /opt/scripts/pre-maintenance.sh <<'EOF'",
+    "#!/bin/bash",
+    "echo \"on-server maintenance ran on $(hostname) at $(date -u)\"",
+    "echo \"$(date -u) maintenance ran\" >> /var/tmp/maintenance-history.log",
+    "EOF",
+    "chmod +x /opt/scripts/pre-maintenance.sh",
+    "/opt/scripts/pre-maintenance.sh"
+  ]
+}

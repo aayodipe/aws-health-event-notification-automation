@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# =============================================================================
+# TEMPLATE for a bundled maintenance procedure (Option A).
+#
+# To use:
+#   1. Copy this file to scripts/<your-procedure-name>.sh
+#   2. Register <your-procedure-name> in ../pre_maintenance.sh (the allow-list
+#      in the case block)
+#   3. Grant any AWS permissions it needs in template.yaml
+#   4. sam build && sam deploy
+#   5. Tag servers with MaintenanceScript=<your-procedure-name>
+#
+# Contract with the pipeline:
+#   $1      the affected instance ID
+#   stdout  only the LAST ~500 characters reach the result card, so print a
+#           few short summary lines; the full output is in CloudWatch Logs
+#   exit 0  -> green SUCCESS card;  any other status -> red FAILED card
+#
+# This runs INSIDE the pipeline, not on the server: act on the instance
+# through AWS CLI calls. To run commands on the server itself, use Option C
+# (an on-server script invoked with the local: tag value).
+# =============================================================================
+set -euo pipefail
+
+INSTANCE_ID="$1"
+
+echo "starting <your-procedure-name> for ${INSTANCE_ID}"
+
+# ---------------------------------------------------------------------------
+# Your procedure goes here. For example:
+#
+#   for VOL in $(aws ec2 describe-instances --instance-ids "$INSTANCE_ID" \
+#       --query 'Reservations[].Instances[].BlockDeviceMappings[].Ebs.VolumeId' \
+#       --output text); do
+#     SNAP=$(aws ec2 create-snapshot --volume-id "$VOL" \
+#       --description "pre-maintenance ${INSTANCE_ID}" \
+#       --query SnapshotId --output text)
+#     echo "snapshot ${VOL} -> ${SNAP}"
+#   done
+# ---------------------------------------------------------------------------
+
+echo "<your-procedure-name> complete for ${INSTANCE_ID}"

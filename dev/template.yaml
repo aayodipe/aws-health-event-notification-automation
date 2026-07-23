@@ -1,0 +1,201 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  AWS Health event automation: real-time capture of Health events,
+  email + Microsoft Teams notifications, and automated actions during
+  scheduled maintenance windows.
+
+Parameters:
+  TeamsWebhookUrl:
+    Type: String
+    NoEcho: true
+    Description: Power Automate (Workflows) webhook URL for the Teams channel
+  AlertEmail:
+    Type: String
+    Description: Email address subscribed to Health notifications
+  MaintenanceAutomationDocument:
+    Type: String
+    Default: ''
+    Description: Optional SSM Automation document to run at maintenance start
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 60
+    MemorySize: 256
+    Environment:
+      Variables:
+        TEAMS_WEBHOOK_PARAM: /health-automation/teams-webhook
+        SNS_TOPIC_ARN: !Ref HealthAlertsTopic
+        EVENTS_TABLE: !Ref HealthEventsTable
+        SSM_DOCUMENT: !Ref MaintenanceAutomationDocument
+
+Resources:
+
+  # ---------- Notification fan-out ----------
+  HealthAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: AWS Health Alerts
+
+  EmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref HealthAlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  TeamsWebhookParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /health-automation/teams-webhook
+      Type: String
+      Value: !Ref TeamsWebhookUrl
+
+  # ---------- State + resilience ----------
+  HealthEventsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: eventArn
+          AttributeType: S
+      KeySchema:
+        - AttributeName: eventArn
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  NotifierDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600  # 14 days
+
+  # ---------- Notifier Lambda ----------
+  HealthNotifierFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: health_notifier.handler
+      CodeUri: src/
+      Environment:
+        Variables:
+          SCHEDULER_ROLE_ARN: !GetAtt SchedulerInvokeRole.Arn
+          AUTOMATION_FUNCTION_ARN: !GetAtt MaintenanceAutomationFunction.Arn
+      DeadLetterQueue:
+        Type: SQS
+        TargetArn: !GetAtt NotifierDLQ.Arn
+      Policies:
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt HealthAlertsTopic.TopicName
+        - DynamoDBCrudPolicy:
+            TableName: !Ref HealthEventsTable
+        - SSMParameterReadPolicy:
+            ParameterName: health-automation/teams-webhook
+        - Statement:
+            - Effect: Allow
+              Action:
+                - scheduler:CreateSchedule
+                - iam:PassRole
+              Resource: '*'
+        - Statement:
+            - Effect: Allow
+              Action:
+                - ec2:DescribeInstances
+                - iam:ListAccountAliases
+              Resource: '*'
+      Events:
+        AllHealthEvents:
+          Type: EventBridgeRule
+          Properties:
+            Pattern:
+              source: [aws.health, custom.health.test]  # remove custom.health.test before production
+
+  # ---------- Maintenance automation Lambda ----------
+  MaintenanceAutomationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: maintenance_automation.handler
+      CodeUri: src/
+      Timeout: 300
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref HealthEventsTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt HealthAlertsTopic.TopicName
+        - SSMParameterReadPolicy:
+            ParameterName: health-automation/teams-webhook
+        - Statement:
+            - Effect: Allow
+              Action:
+                - ssm:StartAutomationExecution
+                - ssm:GetAutomationExecution
+              Resource: '*'
+        - Statement:
+            # Scenario dispatcher: tag lookups, snapshots, doc/run-command paths
+            - Effect: Allow
+              Action:
+                - ec2:DescribeTags
+                - ec2:DescribeInstances
+                - ec2:CreateSnapshot
+                - ec2:CreateTags
+                - ssm:SendCommand
+                - ssm:GetCommandInvocation
+              Resource: '*'
+
+  SchedulerInvokeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeAutomationLambda
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt MaintenanceAutomationFunction.Arn
+
+  # ---------- Monitoring ----------
+  NotifierErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Health notifier Lambda is failing
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref HealthNotifierFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions: [!Ref HealthAlertsTopic]
+
+  DLQDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Health events landed in the dead-letter queue
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt NotifierDLQ.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions: [!Ref HealthAlertsTopic]
+
+Outputs:
+  TopicArn:
+    Value: !Ref HealthAlertsTopic
+  EventsTable:
+    Value: !Ref HealthEventsTable

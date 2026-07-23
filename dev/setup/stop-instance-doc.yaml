@@ -1,0 +1,25 @@
+description: >-
+  Stop the instance ahead of its maintenance window, wait until it is fully
+  stopped, and tag it with the time it was stopped by this automation.
+schemaVersion: '0.3'
+parameters:
+  InstanceId:
+    type: String
+    description: The EC2 instance to stop
+mainSteps:
+  - name: stopInstance
+    action: aws:changeInstanceState
+    inputs:
+      InstanceIds:
+        - '{{ InstanceId }}'
+      DesiredState: stopped
+  - name: markInstance
+    action: aws:executeAwsApi
+    inputs:
+      Service: ec2
+      Api: CreateTags
+      Resources:
+        - '{{ InstanceId }}'
+      Tags:
+        - Key: StoppedByMaintenanceDoc
+          Value: '{{ automation:EXECUTION_ID }}'
